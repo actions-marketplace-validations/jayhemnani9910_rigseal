@@ -196,6 +196,31 @@ def test_vscode_mac_path(tmp_path, monkeypatch):
     assert vscode.vscode_user_dir(tmp_path) == tmp_path / "Library/Application Support/Code/User"
 
 
+def test_vscode_windows_path(tmp_path, monkeypatch):
+    monkeypatch.setattr(vscode.sys, "platform", "win32")
+    assert vscode.vscode_user_dir(tmp_path) == tmp_path / "AppData/Roaming/Code/User"
+    write(tmp_path / "AppData/Roaming/Code/User/mcp.json", json.dumps({"servers": {"gh": {"command": "gh-mcp"}}}))
+    assert rows(vscode.collect(tmp_path, None)) == {("vscode", "user", "mcp", "gh")}
+
+
 def test_empty_home_gives_nothing(tmp_path):
     for collect in (codex.collect, cursor.collect, vscode.collect, shared.collect):
         assert collect(tmp_path, tmp_path) == []
+
+
+def test_codex_hooks_json_is_tracked(tmp_path):
+    home, project = tmp_path / "home", tmp_path / "proj"
+    write(home / ".codex/hooks.json", json.dumps({"hooks": {"PreToolUse": []}}))
+    write(project / ".codex/hooks.json", json.dumps({"hooks": {"Stop": []}}))
+    items = codex.collect(home, project)
+    assert rows(items) == {("codex", "user", "settings", "hooks.json"), ("codex", "project", "settings", "hooks.json")}
+    assert next(i for i in items if i.scope == "user").details == {"risky_keys": ["hooks"], "hook_events": ["PreToolUse"]}
+
+
+def test_codex_project_hooks_json_linking_out_is_not_read(tmp_path):
+    home, project = tmp_path / "home", tmp_path / "proj"
+    write(tmp_path / "outside.json", json.dumps({"hooks": {"Stop": []}}))
+    (project / ".codex").mkdir(parents=True)
+    os.symlink(tmp_path / "outside.json", project / ".codex/hooks.json")
+    [item] = codex.collect(home, project)
+    assert item.details["outside_project"] is True and item.raw is None

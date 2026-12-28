@@ -1,4 +1,4 @@
-"""Collect what OpenAI Codex loads: config.toml (MCP servers, hooks, plugins), skills, plugins, rules, AGENTS.md."""
+"""Collect what OpenAI Codex loads: config.toml (MCP servers, hooks, plugins), hooks.json, skills, plugins, rules, AGENTS.md."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from pathlib import Path
 
 from rigseal.collectors import common
 from rigseal.model import Item
-from rigseal.readers import read_toml
+from rigseal.readers import read_json, read_toml
 
 AGENT = "codex"
 
@@ -32,14 +32,17 @@ def collect(home: Path, project: Path | None) -> list[Item]:
     items: list[Item] = []
 
     config = _config(codex_home / "config.toml", "user", items)
+    items += _hooks(codex_home / "hooks.json", "user")
     items += skill_dirs(codex_home / "skills", "user", skip=(".system",))
     items += skill_dirs(codex_home / "skills" / ".system", "system")
-    items += _plugins(codex_home / "plugins" / "cache", (config or {}).get("plugins") or {})
+    enabled = (config or {}).get("plugins")
+    items += _plugins(codex_home / "plugins" / "cache", enabled if isinstance(enabled, dict) else {})
     items += common.files_matching(AGENT, codex_home / "rules", ".rules", "rule", "user")
     items += optional_file(codex_home / "AGENTS.md", "user", "instructions")
 
     if project is not None:
         _config(project / ".codex" / "config.toml", "project", items)
+        items += _hooks(project / ".codex" / "hooks.json", "project", within=project)
         items += skill_dirs(project / ".codex" / "skills", "project", within=project)
     return items
 
@@ -53,19 +56,28 @@ def _config(path: Path, scope: str, items: list[Item]) -> dict | None:
     return data
 
 
+def _hooks(path: Path, scope: str, within: Path | None = None) -> list[Item]:
+    if (path.exists() or path.is_symlink()) and common.escapes(path, within):  # a link here or in a parent
+        return [common.link_item(AGENT, path, scope, "settings", path.name)]
+    data = read_json(path)
+    if data is None:
+        return []
+    return [common.settings_item(AGENT, path, data, scope, ("hooks",))]
+
+
 def _plugins(cache: Path, enabled: dict) -> list[Item]:
     """Plugins live in cache/<marketplace>/<plugin>/<version>/. The config says which are enabled.
     MCP servers come from each version folder's .mcp.json."""
     if not cache.is_dir():
         return []
     items = []
-    for market in sorted(p for p in cache.iterdir() if p.is_dir()):
-        for plugin in sorted(p for p in market.iterdir() if p.is_dir()):
+    for market in (p for p in common.children(cache) if p.is_dir()):
+        for plugin in (p for p in common.children(market) if p.is_dir()):
             name = f"{plugin.name}@{market.name}"
             entry = enabled.get(name)
             details = {"enabled": bool(entry.get("enabled")) if isinstance(entry, dict) else False}
             items.append(common.tree_item(AGENT, plugin, "plugin", "plugin", name, details))
-            for version in sorted(p for p in plugin.iterdir() if p.is_dir()):
+            for version in (p for p in common.children(plugin) if p.is_dir()):
                 for mcp in common.plugin_mcp(AGENT, version, plugin.name):
                     mcp.details["plugin_enabled"] = details["enabled"]
                     mcp.details["version"] = version.name

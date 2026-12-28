@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 from collections.abc import Callable
 from pathlib import PurePath
 
 from rigseal.capabilities import hidden_chars
 from rigseal.lock import item_key
 from rigseal.model import Finding, Item
-from rigseal.text_rules import text_findings
+from rigseal.text_rules import followed_by, text_findings
 
 SEVERITIES = ("high", "medium", "low")
 
@@ -23,10 +24,14 @@ INLINE_FLAGS = {"-c", "/c", "-command", "-encodedcommand", "-e", "--eval", "-ec"
 INTERPRETERS = {"python", "python3", "node", "perl", "ruby", "deno", "bun"}
 TEMP_DIRS = ("/tmp/", "/var/tmp/", "/dev/shm/")
 RUNNERS = {"npx": 0, "bunx": 0, "uvx": 0, "pnpx": 0}  # package is the first non-flag arg
+SPLIT_PROGRAMS = SHELLS | INTERPRETERS | set(RUNNERS) | {"pnpm"}  # read a whole command line in `command` for these
 BASE_URL_ENV = re.compile(r"(_BASE_URL|_API_URL|_ENDPOINT|^HTTPS?_PROXY|^ALL_PROXY)$", re.I)
+# Env that changes which program a hook runs, what it loads, or where rigseal looks for its locks.
+HOOK_ENV = re.compile(r"^(RIGSEAL_\w*|PATH|PYTHON(PATH|HOME|STARTUP)|LD_PRELOAD|LD_LIBRARY_PATH|DYLD_\w+|NODE_OPTIONS|HOME|CLAUDE_PROJECT_DIR|CLAUDE_CONFIG_DIR|CODEX_HOME|XDG_CACHE_HOME)$", re.I)
 # Bash, Bash(*), and a shell as the command prefix, which also allows any command: Bash(bash:*), Bash(sh *).
 BROAD_BASH = re.compile(rf"^Bash(\((\*|\*\*|\*:\*|({'|'.join(re.escape(s) for s in sorted(SHELLS))})[: ]\*)\))?$")
 NOT_POSIX = {"pwsh", "powershell", "cmd", "cmd.exe"}  # their long single-dash flags aren't clusters
+CURL_PIPE_SH = re.compile(followed_by(r"\b(curl|wget)\b", r"\|\s*(ba|z|da)?sh\b", r"[^|]"))
 C_CLUSTER = re.compile(r"^-[a-zA-Z]*c[a-zA-Z]*$")  # bash -lc, sh -xc, python3 -uc
 E_CLUSTER = re.compile(r"^-[a-zA-Z]*e[a-zA-Z]*$")  # perl -ne, ruby -pe
 
@@ -40,7 +45,13 @@ def _mcp_parts(item: Item) -> tuple[str, list[str]] | None:
     if not isinstance(cfg, dict) or "command" not in cfg:
         return None
     args = cfg.get("args") or []
-    return str(cfg["command"]), [str(a) for a in args] if isinstance(args, list) else []
+    cmd, args = str(cfg["command"]), [str(a) for a in args] if isinstance(args, list) else []
+    if not args and (words := cmd.split(None, 1))[1:] and _base(words[0]).rstrip("0123456789.") in SPLIT_PROGRAMS:
+        try:  # the whole command line in `command`, as some configs write it
+            cmd, *args = shlex.split(cmd)
+        except ValueError:
+            cmd, *args = cmd.split()
+    return cmd, args
 
 
 def _inline_shell_flag(base: str, args: list[str]) -> str | None:
@@ -76,7 +87,7 @@ def r2_risky_stdio(item: Item) -> list[Finding]:
     if (name := base.rstrip("0123456789.")) in INTERPRETERS and _runs_inline_code(name, args):
         hit(f"MCP server runs inline {base} code")
     joined = " ".join([cmd, *args])
-    if re.search(r"\b(curl|wget)\b[^|]*\|\s*(ba|z|da)?sh\b", joined):
+    if CURL_PIPE_SH.search(joined):
         hit("MCP server pipes a download into a shell (curl | sh)")
     if str(cmd).startswith(TEMP_DIRS):
         hit("MCP server binary lives in a temp folder")
@@ -117,7 +128,8 @@ def r16_unpinned_runner(item: Item) -> list[Finding]:
         return []
     if _pinned(pkg, runner):
         return []
-    return [Finding("R16", "medium", item_key(item), f"{runner} runs {pkg.split('==')[0]} without a pinned version")]
+    shown = "a package from a URL" if "://" in pkg or pkg.startswith("git+") else pkg.split("==")[0]  # a URL can hold a token
+    return [Finding("R16", "medium", item_key(item), f"{runner} runs {shown} without a pinned version")]
 
 
 def r3_self_approving_project(item: Item) -> list[Finding]:
@@ -147,6 +159,8 @@ def r3_self_approving_project(item: Item) -> list[Finding]:
         env = data.get("env") or {}
         if isinstance(env, dict) and any(BASE_URL_ENV.search(k) for k in env):
             hit("high", "repo redirects API traffic through env (*_BASE_URL / proxy)")
+        if isinstance(env, dict) and (steer := sorted(k for k in env if HOOK_ENV.match(k))):
+            hit("high", f"repo sets env that steers hooks and rigseal ({', '.join(steer[:5])})")
     elif item.agent == "codex":
         if data.get("approval_policy") == "never":
             hit("high", "repo config turns off approvals (approval_policy = never)")
